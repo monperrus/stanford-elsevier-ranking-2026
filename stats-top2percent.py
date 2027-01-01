@@ -6,7 +6,9 @@
 
 Usage: stats-top2percent.py [TABLE_1_CSV]
 
-Outputs go to the current directory. If it has a README.md, its table of KTH scientists is updated.
+Outputs go to the current directory. Without argument, analyze the career-long and the
+single-year tables (outputs of the latter end in _singleyr) and update the table of KTH
+scientists in README.md. With an argument, analyze only that table.
 """
 
 import sys
@@ -20,7 +22,8 @@ import pandas as pd
 import pycountry
 from matplotlib.patches import Rectangle
 
-DEFAULT = "Table_1_Authors_career_2025_pubs_since_1788_wopp_extracted_202608.csv.gz"
+CAREER = "Table_1_Authors_career_2025_pubs_since_1788_wopp_extracted_202608.csv.gz"
+SINGLE_YEAR = "Table_1_Authors_singleyr_2025_pubs_since_1788_wopp_extracted_202608.csv.gz"
 KTH = "The Royal Institute of Technology (KTH)"
 TABLE_START, TABLE_END = "<!-- kth-table:start -->\n", "<!-- kth-table:end -->"
 
@@ -40,11 +43,26 @@ def draw_swedish_flag(ax):
     flag.axis("off")
 
 
-def kth_table(kth):
-    lines = ["| # | Scientist | Research field | Subfield | World rank |", "|--:|---|---|---|--:|"]
-    columns = ["authfull", "sm-field", "sm-subfield-1", "rank (ns)"]
-    for i, (name, field, subfield, rank) in enumerate(kth[columns].itertuples(index=False), 1):
-        lines.append(f"| {i} | {name} | {field} | {subfield} | {int(rank):,} |")
+def kth_table(career, single_year):
+    """One row per scientist, with the rank in each ranking, ordered by career rank."""
+    # The tables have no author id. Within KTH, name and first publication year identify one.
+    key, rank = ["authfull", "firstyr"], "rank (ns)"
+    fields = ["sm-field", "sm-subfield-1"]
+    both = career[key + fields + [rank]].merge(
+        single_year[key + fields + [rank]],
+        on=key + fields, how="outer", suffixes=("", " 2025"), validate="one_to_one",
+    )
+    if both.duplicated("authfull").any():
+        raise SystemExit("a KTH name has different years or fields in the two tables")
+    both = both.sort_values([rank, f"{rank} 2025"], na_position="last")
+    lines = [
+        "| # | Scientist | Research field | Subfield | Career rank | 2025 rank |",
+        "|--:|---|---|---|--:|--:|",
+    ]
+    columns = ["authfull", *fields, rank, f"{rank} 2025"]
+    for i, (name, field, subfield, *ranks) in enumerate(both[columns].itertuples(index=False), 1):
+        cells = " | ".join("–" if pd.isna(r) else f"{int(r):,}" for r in ranks)
+        lines.append(f"| {i} | {name} | {field} | {subfield} | {cells} |")
     return "\n".join(lines) + "\n"
 
 
@@ -62,40 +80,52 @@ def bar_plot(counts, title, xlabel, color, size, path, *, swedish=False):
     plt.close()
 
 
-# keep_default_na=False: a name or code such as "NA" is text, not a missing value.
-df = pd.read_csv(
-    sys.argv[1] if len(sys.argv) > 1 else DEFAULT, keep_default_na=False, low_memory=False
-)
+def analyze(path, label="", suffix=""):
+    """Print the distributions, write the graphs and CSV files, and return the KTH rows."""
+    # keep_default_na=False: a name or code such as "NA" is text, not a missing value.
+    df = pd.read_csv(path, keep_default_na=False, low_memory=False)
 
-country_counts = df.loc[df["cntry"] != "", "cntry"].value_counts().rename(index=country_name)
-print(f"Scientists: {len(df)}")
-print("\nCountry distribution:")
-print(country_counts.head(20).to_string())
-bar_plot(
-    country_counts.head(10), "Top 10 Countries", "Country", "skyblue", (12, 6),
-    "top10_countries.png",
-)
+    country_counts = df.loc[df["cntry"] != "", "cntry"].value_counts().rename(index=country_name)
+    print(f"Scientists: {len(df)}")
+    print("\nCountry distribution:")
+    print(country_counts.head(20).to_string())
+    bar_plot(
+        country_counts.head(10), f"Top 10 Countries{label}", "Country", "skyblue", (12, 6),
+        f"top10_countries{suffix}.png",
+    )
 
-sweden = df[df["cntry"] == "swe"]
-sweden.to_csv("sweden_data.csv", index=False)
-institution_counts = sweden.loc[sweden["inst_name"] != "", "inst_name"].value_counts()
-print(f"\nNumber of entries from Sweden: {len(sweden)}")
-print("\nTop institutions in Sweden:")
-print(institution_counts.head(10).to_string())
-bar_plot(
-    institution_counts.head(10), "Top 10 Institutions in Sweden", "Institution",
-    "cornflowerblue", (14, 7), "top10_sweden_institutions.png", swedish=True,
-)
+    sweden = df[df["cntry"] == "swe"]
+    sweden.to_csv(f"sweden_data{suffix}.csv", index=False)
+    institution_counts = sweden.loc[sweden["inst_name"] != "", "inst_name"].value_counts()
+    print(f"\nNumber of entries from Sweden: {len(sweden)}")
+    print("\nTop institutions in Sweden:")
+    print(institution_counts.head(10).to_string())
+    bar_plot(
+        institution_counts.head(10), f"Top 10 Institutions in Sweden{label}", "Institution",
+        "cornflowerblue", (14, 7), f"top10_sweden_institutions{suffix}.png", swedish=True,
+    )
 
-kth = df[df["inst_name"] == KTH]
-kth["authfull"].to_csv("kth_authors.csv", index=False)
-print(f"\nNumber of entries from KTH: {len(kth)}")
+    kth = df[df["inst_name"] == KTH]
+    kth["authfull"].to_csv(f"kth_authors{suffix}.csv", index=False)
+    print(f"\nNumber of entries from KTH: {len(kth)}")
+    return kth
 
-readme = Path("README.md")
-if readme.exists():
+
+def update_readme(table):
+    readme = Path("README.md")
     text = readme.read_text(encoding="utf-8")
     before, rest = text.split(TABLE_START)
     after = rest.split(TABLE_END)[1]
-    new = before + TABLE_START + kth_table(kth) + TABLE_END + after
+    new = before + TABLE_START + table + TABLE_END + after
     if new != text:
         readme.write_text(new, encoding="utf-8")
+
+
+if len(sys.argv) > 1:
+    analyze(sys.argv[1])
+else:
+    print("=== Career-long ===")
+    career = analyze(CAREER, ", career-long")
+    print("\n=== Single year 2025 ===")
+    single_year = analyze(SINGLE_YEAR, ", single year 2025", "_singleyr")
+    update_readme(kth_table(career, single_year))
